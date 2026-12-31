@@ -1,3 +1,4 @@
+import gzip, xml.etree.ElementTree as ET
 import os, json, urllib.request, urllib.parse, concurrent.futures, threading, time, re
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -13,9 +14,12 @@ CACHE={}
 ERRORS=[]
 LAST=0
 LOADING=False
+INDEX={}
+TESTED=0
+PROBE={}
 def fetch(url,headers=None,limit=5000000):
     req=urllib.request.Request(url,headers=headers or {})
-    with urllib.request.urlopen(req,timeout=15) as r:
+    with OPENER.open(req,timeout=25) as r:
         data=r.read(limit+1)
         if len(data)>limit: raise ValueError("Response exceeds size limit")
         return data,r.headers.get_content_type()
@@ -27,16 +31,65 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
         if not allowed(newurl): raise ValueError("Untrusted redirect")
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 OPENER=urllib.request.build_opener(SafeRedirect())
+def diagnostic(e):
+    result={"status":e.code}
+    try:
+        j=json.loads(e.read(16384))
+        n=j.get("StatusCode")
+        if isinstance(n,int) or (isinstance(n,str) and n.isdigit()):
+            result["icecatCode"]=int(n)
+    except Exception: pass
+    return result
+
+def probe():
+    try:
+        query=urllib.parse.urlencode({"lang":"EN","icecat_id":"56195846"})
+        raw,_=fetch("https://live-origin.icecat.biz/api?"+query,{"api-token":TOKEN,"content-token":CONTENT})
+        j=json.loads(raw)
+        return {"status":200,"dataReceived":isinstance(j.get("data"),dict)}
+    except HTTPError as e: return diagnostic(e)
+    except Exception: return {"error":"Connection or response error"}
+
+def discover():
+    url="https://data.icecat.biz/export/freexml/EN/2295.vertical.files.index.xml.gz"
+    selected=[]
+    seen=set()
+    count=0
+    eligible=0
+    root=None
+    try:
+        req=urllib.request.Request(url,headers={"Api-Token":TOKEN})
+        with OPENER.open(req,timeout=60) as response:
+            with gzip.GzipFile(fileobj=response) as stream:
+                for event,el in ET.iterparse(stream,events=("start","end")):
+                    if root is None: root=el
+                    if event!="end" or el.tag.split("}")[-1]!="file": continue
+                    count+=1
+                    p=el.attrib
+                    pid=p.get("Product_ID","")
+                    if pid.isdigit() and p.get("Limited","").lower()!="yes" and p.get("Quality") in ("ICECAT","SUPPLIER") and p.get("HighPic") and pid not in seen:
+                        eligible+=1
+                        seen.add(pid)
+                        if len(selected)<20:
+                            selected.append(("Icecat",pid,"Juguetes"))
+                    root.clear()
+                    if count>=5000 or len(selected)>=20: break
+        return selected,{"status":200,"scanned":count,"eligible":eligible,"partial":True}
+    except HTTPError as e: return [],diagnostic(e)
+    except Exception: return [],{"error":"Index download or parsing failed","scanned":count}
+
 def product(seed):
     brand,code,cat=seed
-    query=urllib.parse.urlencode({"lang":"EN","Brand":brand,"ProductCode":code,"content":"essentialinfo,image,gallery"})
+    query=urllib.parse.urlencode({"lang":"EN","icecat_id":code} if brand=="Icecat" else {"lang":"EN","Brand":brand,"ProductCode":code})
     try:
         raw,_=fetch("https://live-origin.icecat.biz/api?"+query,{"api-token":TOKEN,"content-token":CONTENT,"Accept":"application/json"})
         j=json.loads(raw)
-        if j.get("msg")!="OK": return None, {"code":code,"error":"Icecat did not return product","status":j.get("Code")}
+        if not isinstance(j.get("data"),dict): return None, {"code":code,"error":"Icecat did not return product","status":j.get("Code")}
         d=j["data"]; g=d.get("GeneralInfo") or {}
         gallery=[x for x in (d.get("Gallery") or []) if x.get("Type") in ("ProductImage","PackshotFront-Center","ProductPackagingImage") and str(x.get("IsPrivate","0"))=="0"]
         gallery.sort(key=lambda x:(x.get("Type")!="PackshotFront-Center",x.get("IsMain")!="Y"))
+        main=d.get("Image") or {}
+        if isinstance(main,dict): gallery.append({"Pic":main.get("HighPic") or main.get("Pic500x500") or main.get("LowPic")})
         for pic in gallery[:3]:
             url=pic.get("Pic500x500") or pic.get("Pic")
             if not url or not allowed(url): continue
@@ -46,20 +99,26 @@ def product(seed):
                 if mime not in ("image/jpeg","image/png","image/webp") or not 1000<len(img)<=5000000: continue
                 if not (img.startswith(b"\xff\xd8\xff") or img.startswith(b"\x89PNG\r\n\x1a\n") or (img[:4]==b"RIFF" and img[8:12]==b"WEBP")): continue
                 title=g.get("Title") or g.get("ProductName") or brand+" "+code
+                brand=str(g.get("Brand") or brand)
                 return {"id":brand+"-"+code,"name":str(title),"brand":brand,"code":code,"category":cat,"source":"Icecat","image":"/image/"+brand+"-"+code,"bytes":img,"mime":mime},None
             except Exception: continue
         return None,{"code":code,"error":"No eligible product photograph"}
-    except HTTPError as e: return None,{"code":code,"error":"Icecat HTTP error","status":e.code}
+    except HTTPError as e: return None,{"code":code,"error":"Icecat HTTP error",**diagnostic(e)}
     except Exception: return None,{"code":code,"error":"Connection or invalid response"}
 def refresh():
-    global LOADING,LAST,CACHE,ERRORS
+    global LOADING,LAST,CACHE,ERRORS,INDEX,TESTED,PROBE
     try:
         records={}; errors=[]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            for item,error in pool.map(product,SEEDS):
-                if item: records[item["id"]]=item
-                if error: errors.append(error)
+        PROBE=probe()
+        seeds,INDEX=discover()
+        TESTED=len(seeds)
+        for seed in seeds:
+            item,error=product(seed)
+            if item: records[item["id"]]=item
+            if error: errors.append(error)
+            time.sleep(1)
         with LOCK: CACHE=records; ERRORS=errors; LAST=time.time()
+        print(json.dumps({"event":"icecat_diagnostic_v2","probe":PROBE,"index":INDEX,"tested":TESTED,"valid":len(records),"errors":errors}),flush=True)
     finally:
         with LOCK: LOADING=False
 def schedule():
@@ -76,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
         path=urllib.parse.urlparse(self.path).path
         if path=="/healthz": return self.send({"ok":True})
         if path=="/api/status":
-            schedule(); return self.send({"configured":bool(TOKEN and CONTENT),"loading":LOADING,"tested":len(SEEDS) if LAST else 0,"valid":len(CACHE),"errors":ERRORS,"publicApproved":READY})
+            schedule(); return self.send({"configured":bool(TOKEN and CONTENT),"loading":LOADING,"tested":TESTED,"probe":PROBE,"index":INDEX,"valid":len(CACHE),"errors":ERRORS,"publicApproved":READY})
         if path=="/api/catalog":
             schedule()
             return self.send({"products":[{k:v for k,v in p.items() if k not in ("bytes","mime")} for p in CACHE.values()] if READY else [],"loading":LOADING,"approved":READY})
