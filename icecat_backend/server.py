@@ -1,3 +1,4 @@
+import base64, hmac
 import gzip, xml.etree.ElementTree as ET
 import os, json, urllib.request, urllib.parse, concurrent.futures, threading, time, re
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -8,6 +9,7 @@ SEEDS=[("LEGO",x,"Construcción") for x in ["75375","76961","42151","76419","311
 SEEDS += [("Ravensburger",x,"Juegos y puzzles") for x in ["26048","27597","27460","15004"]]
 TOKEN=os.getenv("ICECAT_API_TOKEN","")
 CONTENT=os.getenv("ICECAT_CONTENT_TOKEN","")
+REVIEW_PASSWORD=os.getenv("PLAYDUEL_REVIEW_PASSWORD","")
 READY=os.getenv("ICECAT_PUBLIC_APPROVED","").lower()=="true"
 LOCK=threading.Lock()
 CACHE={}
@@ -131,8 +133,38 @@ class Handler(BaseHTTPRequestHandler):
     def send(self,data,mime="application/json",status=200):
         if not isinstance(data,bytes): data=json.dumps(data,ensure_ascii=False).encode()
         self.send_response(status); self.send_header("Content-Type",mime); self.send_header("Content-Length",str(len(data))); self.send_header("Cache-Control","no-store"); self.send_header("X-Content-Type-Options","nosniff"); self.end_headers(); self.wfile.write(data)
+    def review_auth(self):
+        if not REVIEW_PASSWORD:
+            self.send(b"Configure PLAYDUEL_REVIEW_PASSWORD in Render.", "text/plain",503)
+            return False
+        try:
+            header=self.headers.get("Authorization","")
+            if header.startswith("Basic "):
+                supplied=base64.b64decode(header[6:],validate=True).decode("utf-8")
+                if hmac.compare_digest(supplied.encode(),("jpsueiro:"+REVIEW_PASSWORD).encode()):
+                    return True
+        except Exception: pass
+        self.send_response(401)
+        self.send_header("WWW-Authenticate",'Basic realm="PLAYDUEL private review", charset="UTF-8"')
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Content-Length","0")
+        self.end_headers()
+        return False
     def do_GET(self):
         path=urllib.parse.urlparse(self.path).path
+        if path=="/review" or path.startswith("/review/"):
+            if not self.review_auth(): return
+            schedule()
+            if path=="/review":
+                return self.send(Path(__file__).with_name("review.html").read_bytes(),"text/html; charset=utf-8")
+            if path=="/review/catalog":
+                with LOCK:
+                    products=[{**{k:v for k,v in p.items() if k not in ("bytes","mime","image")},"image":"/review/image/"+urllib.parse.quote(p["id"],safe=""),"sizeBytes":len(p["bytes"])} for p in CACHE.values()]
+                return self.send({"products":products,"loading":LOADING,"tested":TESTED,"errors":ERRORS})
+            if path.startswith("/review/image/"):
+                p=CACHE.get(urllib.parse.unquote(path[len("/review/image/"):]))
+                if p: return self.send(p["bytes"],p["mime"])
+            return self.send({"error":"Not found"},status=404)
         if path=="/healthz": return self.send({"ok":True})
         if path=="/api/status":
             schedule(); return self.send({"configured":bool(TOKEN and CONTENT),"loading":LOADING,"tested":TESTED,"probe":PROBE,"index":INDEX,"valid":len(CACHE),"errors":ERRORS,"publicApproved":READY})
